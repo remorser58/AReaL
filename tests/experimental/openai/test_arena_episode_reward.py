@@ -397,6 +397,41 @@ def test_equally_scored_segments_keep_episode_response_validation(invalid_termin
     assert [leaf.rollout_reward for leaf in exported.values()] == [expected, expected]
 
 
+@pytest.mark.parametrize("all_scored", [False, True])
+@pytest.mark.parametrize("shared_ancestor", [False, True])
+def test_compacted_episode_checks_graph_once(monkeypatch, all_scored, shared_ancestor):
+    """One graph check selects the validation scope even for pre-scored leaves."""
+    cache = _compacted_session()
+    if all_scored:
+        cache.set_reward("71", 0.8)
+        cache.set_reward("72", 0.8)
+    if shared_ancestor:
+        cache["72"].parent = cache["1"]
+    cache["72"].metadata["response_parse"] = {
+        "tool_call_parse_failed": False,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    cache.set_last_reward(0.8)
+    check = InteractionCache._episode_reward_rejection
+    checked_rewards = []
+
+    def track_check(self, reward):
+        checked_rewards.append(reward)
+        return check(self, reward)
+
+    monkeypatch.setattr(InteractionCache, "_episode_reward_rejection", track_check)
+
+    exported = finalize_interactions(cache, style="concat", episode_reward=0.8)
+
+    assert checked_rewards == [0.8]
+    assert exported["72"].reward == (0.0 if shared_ancestor else 0.8)
+    assert exported["71"].reward == (
+        None if shared_ancestor and not all_scored else 0.8
+    )
+    assert [leaf.rollout_reward for leaf in exported.values()] == [0.8] * 3
+
+
 @pytest.mark.parametrize("token_rewards", [False, True])
 def test_episode_reference_does_not_score_unscored_shared_branch(token_rewards):
     """A normalization reference does not admit an ambiguously unscored row."""

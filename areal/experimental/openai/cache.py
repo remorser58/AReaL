@@ -186,21 +186,24 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         self.set_reward(interaction_id, reward)
         self._last_task_reward_id = interaction_id
 
-    def assign_episode_reward(self, reward: float) -> None:
-        """Score disjoint exported concat segments with one episode return.
+    def assign_episode_reward(self, reward: float) -> bool:
+        """Score disjoint exported concat segments and report episode scope.
 
         Call only on a view of exported leaves, before tensor serialization.
         This is an explicit opt-in for agents with episode-level rewards, such
         as Arena tasks whose context compaction creates independent chains.
         Shared ancestry or explicit process/branch rewards retain their current
         semantics: validate every chain before making any changes.
+        Return whether the graph supports episode-level response validation,
+        including when every leaf already has a score.
         """
         if not math.isfinite(reward):
             raise ValueError("Episode reward must be finite")
-        if not any(leaf.reward is None for leaf in self.values()):
-            return
-
+        restored = sum(leaf.reward is None for leaf in self.values())
         rejection = self._episode_reward_rejection(reward)
+        if not restored:
+            return rejection is None
+
         if rejection is not None:
             reason, leaf_id, interaction_id = rejection
             logger.warning(
@@ -213,9 +216,8 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                 str(interaction_id)[:80],
                 len(self),
             )
-            return
+            return False
 
-        restored = sum(leaf.reward is None for leaf in self.values())
         for interaction_id, leaf in self.items():
             self.set_reward(interaction_id, reward)
             leaf.rollout_reward = reward
@@ -227,9 +229,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             len(self),
         )
 
-    def _can_assign_episode_reward(self, reward: float) -> bool:
-        """Check that disjoint concat chains permit episode-level scoring."""
-        return self._episode_reward_rejection(reward) is None
+        return True
 
     def _episode_reward_rejection(
         self, reward: float

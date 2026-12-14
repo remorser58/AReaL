@@ -54,6 +54,65 @@ def response_validator_for_policy(
     raise ValueError(f"Unknown response validation policy: {policy!r}")
 
 
+def _resolve_episode_terminal(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+    recorded_id: str | None,
+) -> str | None:
+    if recorded_id in interactions:
+        return recorded_id
+    if len(interactions) == 1:
+        return next(iter(interactions))
+    scored = [key for key, value in interactions.items() if value.reward is not None]
+    return scored[0] if len(scored) == 1 else None
+
+
+def _find_response_failures(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+    validator: ResponseValidator,
+    episode_terminal_id: str | None,
+) -> dict[str, str]:
+    if episode_terminal_id is not None:
+        error = validator(interactions[episode_terminal_id])
+        return dict.fromkeys(interactions, error) if error is not None else {}
+    return {
+        key: error
+        for key, value in interactions.items()
+        if (error := validator(value)) is not None
+    }
+
+
+def _apply_response_failures(
+    cache: InteractionCache,
+    failures: dict[str, str],
+    episode_terminal_id: str | None,
+) -> None:
+    for interaction_id, error in failures.items():
+        interaction = cache[interaction_id]
+        metadata = dict(interaction.metadata or {})
+        metadata["reward_validation_error"] = error
+        metadata.setdefault(
+            "reward_before_response_validation",
+            interaction.original_reward
+            if interaction.original_reward is not None
+            else interaction.reward,
+        )
+        if episode_terminal_id is not None:
+            metadata["reward_validation_scope"] = "episode"
+            metadata["reward_validation_final_response_id"] = episode_terminal_id
+            interaction.rollout_reward = 0.0
+        interaction.metadata = metadata
+        interaction.original_reward = 0.0
+        cache.set_reward(interaction_id, 0.0)
+        if interaction._cache is not None:
+            interaction._cache = {
+                **interaction._cache,
+                "rewards": torch.zeros_like(interaction._cache["rewards"]),
+                "original_rewards": torch.zeros_like(
+                    interaction._cache["original_rewards"]
+                ),
+            }
+
+
 def finalize_interactions(
     cache: InteractionCache,
     *,
@@ -94,68 +153,25 @@ def finalize_interactions(
             )
         return interactions
 
-    episode_scope = False
+    episode_terminal_id = None
     episode_reference = episode_reward
     if episode_reward is not None and interactions:
         # One explicit task return may span independent compaction segments.
         # Identify its terminal response from reward assignment, not leaf order.
-        if terminal_id not in interactions:
-            scored = [
-                key for key, value in interactions.items() if value.reward is not None
-            ]
-            terminal_id = (
-                next(iter(interactions))
-                if len(interactions) == 1
-                else scored[0]
-                if len(scored) == 1
-                else None
-            )
+        terminal_id = _resolve_episode_terminal(interactions, terminal_id)
         if terminal_id is None and response_validator is not None:
             raise ValueError("Episode response validation requires a final response ID")
         cache = InteractionCache.from_dict(interactions)
-        episode_scope = cache._can_assign_episode_reward(episode_reward)
-        cache.assign_episode_reward(episode_reward)
+        if cache.assign_episode_reward(episode_reward):
+            episode_terminal_id = terminal_id
 
     if response_validator is not None:
-        if episode_scope:
-            error = response_validator(interactions[terminal_id])
-            failures = (
-                [(key, value, error) for key, value in interactions.items()]
-                if error is not None
-                else []
-            )
-        else:
-            failures = []
-            for interaction_id, interaction in interactions.items():
-                error = response_validator(interaction)
-                if error is not None:
-                    failures.append((interaction_id, interaction, error))
-        for interaction_id, interaction, error in failures:
-            if episode_reward is not None and interaction_id == terminal_id:
-                episode_reference = 0.0
-            metadata = dict(interaction.metadata or {})
-            metadata["reward_validation_error"] = error
-            metadata.setdefault(
-                "reward_before_response_validation",
-                interaction.original_reward
-                if interaction.original_reward is not None
-                else interaction.reward,
-            )
-            if episode_scope:
-                metadata["reward_validation_scope"] = "episode"
-                metadata["reward_validation_final_response_id"] = terminal_id
-                interaction.rollout_reward = 0.0
-            interaction.metadata = metadata
-            interaction.original_reward = 0.0
-            cache.set_reward(interaction_id, 0.0)
-            if interaction._cache is not None:
-                interaction._cache = {
-                    **interaction._cache,
-                    "rewards": torch.zeros_like(interaction._cache["rewards"]),
-                    "original_rewards": torch.zeros_like(
-                        interaction._cache["original_rewards"]
-                    ),
-                }
+        failures = _find_response_failures(
+            interactions, response_validator, episode_terminal_id
+        )
+        _apply_response_failures(cache, failures, episode_terminal_id)
+        if episode_reward is not None and terminal_id in failures:
+            episode_reference = 0.0
 
     # Filling unscored segments requires a safe disjoint graph; carrying the
     # caller's episode reference does not. Keep missing/explicit row rewards
